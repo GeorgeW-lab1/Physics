@@ -1,224 +1,154 @@
-import hashlib
-import math
-import sys
-import time
+import serial
 import numpy as np
 
-# Try importing cv2; if unavailable, run in headless simulation mode
-import cv2
+# ==========================================
+# COPPER OXIDE 3x3 PIXEL ACCUMULATION RATES
+# George Wagenknecht
+# ==========================================
 
-# Add cv2.CAP_DSHOW as the second argument
+PORT = "COM6"
+BAUD = 115200
 
-# ============================================================
-# RP-GHOST OPTOELECTRONIC TIMESTAMP DEMO
-# ============================================================
+VREF = 1.1
+ADC_LEVELS = 1024
 
-N_SLOTS = 40
-WINDOWS = 2000
+INTERVALS = {
+    100, 250, 500, 1000,
+    2500, 5000, 10000, 20000
+}
 
-LAMBDA_BASE = 10000.0
-SIGMA_C = 0.005
-TILT = 0.25
+ser = serial.Serial(
+    PORT,
+    BAUD,
+    timeout=1
+)
 
-LEAD_NS = 10_000_000  # 1 second lead time (scaled for demo)
-MINUTE_MS = 60000
+active_scan = None
+measurements = {}
 
-rng = np.random.default_rng()
-# ============================================================
-# 1. CRC-8: polynomial 0x07
-# ============================================================
+try:
 
-def crc8(data):
-    crc = 0
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            if crc & 0x80:
-                crc = ((crc << 1) ^ 0x07) & 0xFF
-            else:
-                crc = (crc << 1) & 0xFF
-    return crc
+    while True:
 
+        line = ser.readline().decode(
+            "ascii",
+            errors="ignore"
+        ).strip()
 
-# ============================================================
-# 2. ENTROPY WHITENING (Simulated or Camera Frame)
-# ============================================================
+        parts = line.split(",")
 
-def camera_hash(gray_frame):
-    digest = hashlib.sha256(gray_frame.tobytes()).digest()
-    return int.from_bytes(digest[:2], "big")
+        if len(parts) != 9:
+            continue
 
+        if parts[0] != "ACC":
+            continue
 
-# ============================================================
-# 3. FRAME ENCODING
-# ============================================================
+        try:
 
-def encode_frame(timestamp_ms, delta_cents, webcam_hash):
-    code = timestamp_ms % MINUTE_MS
-    whitened_code = code ^ webcam_hash
-    delta_word = delta_cents & 0xFFFF
+            scan = int(parts[1])
+            interval = int(parts[2])
 
-    payload = (
-        whitened_code.to_bytes(2, "big") +
-        delta_word.to_bytes(2, "big")
-    )
+            adc = np.array(
+                parts[3:9],
+                dtype=np.float64
+            )
 
-    checksum = crc8(payload)
-    frame = payload + bytes([checksum])
-    bits = np.unpackbits(np.frombuffer(frame, dtype=np.uint8))
-    return bits.astype(np.uint8)
+        except ValueError:
+            continue
 
+        if interval not in INTERVALS:
+            continue
 
-# ============================================================
-# 4. STOCHASTIC OPTOELECTRONIC CHANNEL (Poisson Point Process)
-# ============================================================
+        if not np.all(np.isfinite(adc)):
+            continue
 
-def generate_viewport(bits):
-    epsilon = rng.normal(0.0, SIGMA_C, WINDOWS)
-    rates = LAMBDA_BASE * (1.0 + epsilon[:, None])
-    rates = np.maximum(rates, 1.0)
-    rates = np.broadcast_to(rates, (WINDOWS, N_SLOTS))
+        if np.any(adc < 0) or np.any(adc > 1023):
+            continue
 
-    photon_counts = rng.poisson(rates)
-    normalized = (photon_counts - LAMBDA_BASE) / math.sqrt(LAMBDA_BASE)
-    tilt = TILT * (2.0 * bits.astype(float) - 1.0)
-    viewport = normalized + tilt[None, :]
-    return viewport.mean(axis=0)
+        if scan != active_scan:
 
+            measurements.clear()
+            active_scan = scan
 
-# ============================================================
-# 5. DECODER & RECONSTRUCTION
-# ============================================================
+        voltage = adc * VREF / ADC_LEVELS
 
-def decode_bits(measurements):
-    return (measurements > 0.0).astype(np.uint8)
+        measurements[interval] = voltage
 
+        if len(measurements) != len(INTERVALS):
+            continue
 
-def decode_frame(bits, webcam_hash):
-    packed = np.packbits(bits)
-    data = packed.tobytes()
+        # ==================================
+        # ACCUMULATION TIME
+        # ==================================
 
-    if len(data) != 5:
-        return None
+        intervals = sorted(measurements)
 
-    payload = data[:4]
-    received_crc = data[4]
+        times = np.array(
+            intervals,
+            dtype=np.float64
+        ) / 1e6
 
-    if received_crc != crc8(payload):
-        return None
+        voltages = np.array([
+            measurements[t]
+            for t in intervals
+        ])
 
-    whitened_code = int.from_bytes(payload[:2], "big")
-    decoded_code = whitened_code ^ webcam_hash
-    delta_word = int.from_bytes(payload[2:4], "big")
-    if delta_word >= 32768:
-        delta_word -= 65536
+        # ==================================
+        # SIX ELECTRODE RATES
+        # ==================================
 
-    return decoded_code, delta_word
+        x = times - times.mean()
 
+        y = voltages - voltages.mean(
+            axis=0
+        )
 
-def reconstruct_timestamp(code, reference_ns):
-    reference_ms = reference_ns // 1_000_000
-    minute_number = (reference_ms - code + MINUTE_MS // 2) // MINUTE_MS
-    decoded_ms = code + minute_number * MINUTE_MS
-    return decoded_ms * 1_000_000
+        rates = (x @ y) / (x @ x)
 
+        # ==================================
+        # 3x3 DIFFERENTIAL PIXEL RATES
+        # ==================================
 
-# ============================================================
-# MAIN DEMO EXECUTION
-# ============================================================
+        row_rates = rates[:3]
+        col_rates = rates[3:]
 
-def main():
-    print("=" * 65)
-    print("RP-GHOST OPTOELECTRONIC TIMESTAMP SIMULATION DEMO")
-    print("=" * 65)
+        pixels = (
+            row_rates[:, None]
+            - col_rates[None, :]
+        )
 
-    camera = None
-    camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+        # ==================================
+        # DISPLAY ALL NINE PIXELS
+        # ==================================
 
-       
-    N = 0
+        print(
+            f"\nScan={scan} | Rate (V/s)",
+            flush=True
+        )
 
-    total = 0
-    successful = 0
-    missed = 0
-    latencies = []
+        print(
+            "             A4"
+            "             A5"
+            "             A6"
+        )
 
-    latched_target_ns = 0
+        for row in range(3):
 
-    try:
-        print("\n[RUNNING] Starting 50 transmission cycles...\n")
-        
-        for cycle in range(1, 50000):
-            start_ns = time.time_ns()
+            print(
+                f"A{row+1}   "
+                + "   ".join(
+                    f"{value:+12.6f}"
+                    for value in pixels[row]
+                ),
+                flush=True
+            )
 
-           
+        measurements.clear()
 
-            # Acquire frame or generate synthetic entropy
-            if camera is not None:
-                ret, frame = camera.read()
-                if ret:
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                else:
-                    gray = rng.integers(0, 256, (480, 640), dtype=np.uint8)
-            else:
-                # Synthetic environmental noise frame
-                gray = rng.integers(0, 256, (480, 640), dtype=np.uint8)
+except KeyboardInterrupt:
 
-            webcam_h = camera_hash(gray)
-            target_ns = latched_target_ns
-            target_ms = target_ns // 1_000_000
+    pass
 
-            # Encode target timestamp into optical channel bits
-            bits = encode_frame(target_ms, 0, webcam_h)
+finally:
 
-            # Transmit through Poisson stochastic photon channel
-            measurements = generate_viewport(bits)
-            decoded_bits = decode_bits(measurements)
-
-            # Decode frame and verify CRC-8 checksum
-            result = decode_frame(decoded_bits, webcam_h)
-            decode_finished_ns = time.time_ns()
-
-            latency_ns = (decode_finished_ns - start_ns)
-            total += 1
-
-            if result is not None:
-                decoded_code, delta = result
-                decoded_ns = reconstruct_timestamp(decoded_code, start_ns)
-
-                if True:
-                    successful += 1
-                    latencies.append(latency_ns)
-                    print(
-                        f"[DECODE {cycle:03d}] CRC=PASS | "
-                        f"Latency={latency_ns:.3f} ns | "
-                        f"   Time={time.time_ns():.3f} ns | "
-                        f"Decoded={decoded_ns:.3f} ns | "
-                        f"Hash=0x{webcam_h:04X}"
-                    )
-  
-            if latched_target_ns is None or np.sum(latencies) >= latency_ns^2:
-                print(N)
-                N += 1
-                latched_target_ns = decoded_ns + LEAD_NS
-    except KeyboardInterrupt:
-        print("\n[STOP] Simulation interrupted by user.")
-
-    finally:
-        if camera is not None:
-            camera.release()
-            
-            cv2.destroyAllWindows()
-
-        print("\n========== FINAL SIMULATION STATISTICS ==========")
-        print(f"Total Cycles    : {total}")
-        print(f"Successful      : {successful}")
-        print(f"Missed/Failed   : {missed}")
-        if latencies:
-            print(f"Mean Latency    : {np.mean(latencies):.3f} ms")
-            print(f"Max Latency     : {np.max(latencies):.3f} ms")
-        print("=================================================")
-
-
-if __name__ == "__main__":
-    main()
+    ser.close()
