@@ -300,8 +300,12 @@ def arguments():
     p.add_argument('--headless',action='store_true',help='Console + CSV, no display. Geometry labels fixed at CLI values.')
     p.add_argument('--stream',action='store_true',help='Also log all timestamped four-channel raw/reconstruction samples.')
     p.add_argument('--stability',type=float,default=.18,help='Smoothing time in seconds; larger is steadier.')
+    p.add_argument('--sphere-center', type=float, nargs=3, default=(0.,0.,0.), metavar=('X','Y','Z'), help='Hypothetical global centre; arbitrary finite coordinates.')
+    p.add_argument('--sphere-radius', type=float, default=1., help='Positive phase-space scale.')
     p.add_argument('--output',default='polariser_uco'); p.add_argument('--self-test',action='store_true')
     a=p.parse_args()
+    if not np.all(np.isfinite(a.sphere_center)) or not np.isfinite(a.sphere_radius) or a.sphere_radius <= 0:
+        p.error("Sphere centre must be finite and radius positive and finite.")
     if (not np.isfinite(a.stability) or a.stability<=0 or a.fps<=0 or a.exposure_ms<=0 or not 0<=a.readout_ms<1000/a.fps or a.rows<2 or a.block<2
         or min(a.frame_uncertainty_ms,a.row_uncertainty_us,a.position_uncertainty_mm,a.tolerance,a.absolute_adu)<0
         or a.sensor_height_mm<=0 or not 0<=a.gap_mm<=70 or not 0<=a.angle<=180):
@@ -314,9 +318,23 @@ class SignalSphere:
     """Intensity-radius and channel-contrast direction; not physical XYZ."""
     basis = np.array([[1,-1,0,0], [1,1,-2,0], [1,1,1,-3]], float)
     basis /= np.linalg.norm(basis, axis=1)[:,None]
-    def __init__(self, stability=.18):
+    def __init__(self, stability=.18, center=(0.,0.,0.), radius=1.):
         self.stability = stability
+        self.center = np.asarray(center, dtype=float)
+        self.radius = float(radius)
+        if self.center.shape != (3,) or not np.all(np.isfinite(self.center)) or not np.isfinite(self.radius) or self.radius <= 0:
+            raise ValueError("Invalid sphere geometry")
+
         self.points = deque(maxlen=600)
+
+    def world_points(self, local):
+        return self.center + self.radius * np.asarray(local, dtype=float)
+
+    def move(self, delta):
+        new = self.center + np.asarray(delta, dtype=float)
+        if new.shape != (3,) or not np.all(np.isfinite(new)):
+            raise ValueError("Invalid sphere translation")
+        self.center = new
     def reset(self):
         self.points.clear()
     def update(self, values):
@@ -396,7 +414,10 @@ class SignalSphere:
             cv2.putText(image,f'Phase-space radius: {np.linalg.norm(points[-1]):.3f}',(18,52),0,.55,(100,255,255),1)
         cv2.putText(image,'LIVE OPTICAL PHASE SPACE',(18,28),0,.7,(230,230,230),1)
         cv2.putText(image,'X: intensity | Y: velocity | Z: acceleration',(18,510),0,.52,(200,200,200),1)
-        cv2.putText(image,'Square / cube / sphere identity: not observable',(18,535),0,.52,(200,200,200),1)
+        cv2.putText(image,'Centre (hypothetical): '+', '.join(f'{v:.4g}' for v in self.center),(18,100),0,.48,(200,200,200),1)
+        if len(points):
+            cv2.putText(image,'Global: '+', '.join(f'{v:.4g}' for v in self.world_points(points[-1])),(18,122),0,.48,(200,200,200),1)
+        cv2.putText(image,'Move: A/D X, S/W Y, Z/X Z | H home',(18,535),0,.52,(200,200,200),1)
         return image
 
 
@@ -419,7 +440,7 @@ def run(a):
     tests=SurvivorSet(a.block,a.tolerance,a.absolute_adu)
     inverse=InverseExposure(exposure,max_gap,cadence,a.frame_uncertainty_ms/1000.,a.row_uncertainty_us/1e6,a.position_uncertainty_mm/1000.,tests)
     modes=RecursiveModes(cadence)
-    sphere=SignalSphere(a.stability)
+    sphere=SignalSphere(a.stability, a.sphere_center, a.sphere_radius)
     name='UCO / UFTI | live polariser stream'; config=(a.gap_mm,a.angle)
     start=time.monotonic(); last=start; frame_id=0; last_x=None; last_model=None
     epoch=1; dark=None; ref=None; previous=None; candidate=False; status="Collecting signal"
@@ -528,6 +549,9 @@ def run(a):
                 cv2.imshow('Optical signal sphere',sphere.render(cv2,recent))
                 cv2.imshow(name,panel); key=cv2.waitKey(1)&255
                 if key in (ord('q'),27): break
+                moves = {ord('a'):(-1,0,0),ord('d'):(1,0,0),ord('s'):(0,-1,0),ord('w'):(0,1,0),ord('z'):(0,0,-1),ord('x'):(0,0,1)}
+                if key in moves: sphere.move(np.array(moves[key])*sphere.radius)
+                if key == ord('h'): sphere.center = np.asarray(a.sphere_center, dtype=float)
                 if key==ord('b') and modes.age>=1 and np.isfinite(var):
                     dark=(mean,noise,var); ref=None; previous=None; candidate=False
                     sphere.reset(); epoch+=1; tests=SurvivorSet(a.block,a.tolerance,a.absolute_adu); inverse.tests=tests
@@ -576,5 +600,10 @@ if __name__=='__main__':
         a=sphere.render(cv2,rr); b=sphere.render(cv2,rr[:-1])
         assert not np.array_equal(a[100:480],b[100:480])
         assert np.max(np.linalg.norm(np.diff(pts,axis=0),axis=1)) < .2
+        translated=SignalSphere(center=(100.,-200.,300.), radius=2.)
+        assert np.allclose(translated.world_points([.5,0,-.5]),[101,-200,299])
+        translated.move([1,2,3])
+        assert np.allclose(translated.center,[101,-198,303])
+        print('PASS: arbitrary sphere translation and scale')
         print('PASS: smoothed three-axis phase space, constant signal, gap reset, visible rendering')
     else: run(args)
