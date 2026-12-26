@@ -5,6 +5,7 @@ UCO: causal mask on estimated sensor-event times; independent common-mode
 projector and orthogonal residual. UFTI: finite quotient of reconstruction
 hypotheses and nested falsification sets, using prequential optical forecasts.
 No stored image frames, no invented samples in acquisition gaps.
+Camera placed downward, flat, with some visibile light perpendicular to the screen.
 
 This is classical, approximate optical signal processing, not photon counting,
 quantum tomography, a multiverse test, or proof of a causal optical interaction.
