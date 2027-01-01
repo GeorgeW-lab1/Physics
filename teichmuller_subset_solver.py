@@ -11,7 +11,7 @@ Examples:
   python teichmuller_subset_solver.py --self-test
   python teichmuller_subset_solver.py --plot results.png
 
-Outputs: subset_result.json and selected_indices.json (zero-based indices).
+Outputs: subset_result.json and selected_indices.json (verified zero-based indices only).
 The four-vortex cell demonstrates a binary geometry-to-phase encoding.
 The weighted tiled interferometer is a separate proposed optical evaluator.
 Exact integer operations establish feasibility and verify every witness.
@@ -273,7 +273,7 @@ def exact_sum(w, mask):
 
 # ---------------- Simulated optical candidate search -------------------------
 
-def optical_search(w, target, starting_mask, optics, iterations, batch, seed, quiet):
+def optical_search(w, target, starting_mask, optics, iterations, batch, seed, quiet, stop_at=0):
     """
     Propose binary flips and two-bit toggles. Rank by measured (simulated)
     |residual|, use thermal acceptance, and verify accepted candidates digitally.
@@ -288,7 +288,7 @@ def optical_search(w, target, starting_mask, optics, iterations, batch, seed, qu
     best_r = int(rb.sum())
     history = [(0, abs(best_r))]
     current_r = best_r
-    if best_r == 0:
+    if abs(best_r) <= stop_at:
         return best, history, 0
     # Avoid unbounded temporary allocation with unusually small tile size.
     batch = max(1, min(batch, 256, 2000000//max(1, len(rb))))
@@ -329,11 +329,136 @@ def optical_search(w, target, starting_mask, optics, iterations, batch, seed, qu
         if not quiet and (step % 250 == 0 or best_r == 0):
             print(f"  optical step {step:,} | proposals {evaluated:,} | "
                   f"best absolute residual {abs(best_r):,}", flush=True)
-        if best_r == 0:
+        if abs(best_r) <= stop_at:
             break
     if exact_sum(w, best)-target != best_r:
         raise RuntimeError("Incremental residual consistency check failed.")
     return best, history, evaluated
+
+
+# ---------------- Exact signed-integer residual closure -----------------------
+def balance_candidate(w, target, mask, rng):
+    """Move a subset near the target without losing int64 precision."""
+    delta = target-exact_sum(w, mask)
+    if not delta:
+        return 0
+    # A random prefix of eligible items reduces a large gap in O(N).
+    add = delta > 0
+    ids = np.flatnonzero(~mask if add else mask)
+    if len(ids):
+        ids = rng.permutation(ids)
+        prefix = np.cumsum(w[ids], dtype=np.int64)
+        k = int(np.searchsorted(prefix, abs(delta), side="right"))
+        if k:
+            mask[ids[:k]] = add
+            delta += (-1 if add else 1)*int(prefix[k-1])
+    return delta
+
+
+def close_one_or_two(w, mask, delta, order):
+    """Find an exact one/two-index change from sorted integer values."""
+    if delta == 0:
+        return ()
+    selected = order[mask[order]]
+    excluded = order[~mask[order]]
+    sv, ev = w[selected], w[excluded]
+    eligible = excluded if delta > 0 else selected
+    ev_side = w[eligible]
+    gap = abs(delta)
+    # One flip.
+    if len(eligible):
+        j = int(np.searchsorted(ev_side, gap))
+        if j < len(eligible) and int(ev_side[j]) == gap:
+            return (int(eligible[j]),)
+    # Opposite-sign pair: add an excluded item, remove a selected one.
+    # Use vectorized binary search in bounded-size chunks.
+    for off in range(0, len(selected), 131072):
+        src_ids = selected[off:off+131072]
+        wanted = w[src_ids]+delta
+        pos = np.searchsorted(ev, wanted)
+        ok = np.flatnonzero(pos < len(ev))
+        if len(ok):
+            ok = ok[ev[pos[ok]] == wanted[ok]]
+            if len(ok):
+                i = int(ok[0])
+                return (int(src_ids[i]), int(excluded[pos[i]]))
+    # Same-sign pair: add two excluded or remove two selected items.
+    # Ensure that the two indices are distinct, including repeated weights.
+    if len(eligible) >= 2:
+        for off in range(0, len(eligible), 131072):
+            idx = np.arange(off, min(off+131072, len(eligible)))
+            wanted = gap-ev_side[idx]
+            pos = np.searchsorted(ev_side, wanted)
+            pos = pos+(pos==idx)
+            ok = np.flatnonzero(pos < len(eligible))
+            if len(ok):
+                ok = ok[ev_side[pos[ok]] == wanted[ok]]
+                if len(ok):
+                    i = int(ok[0])
+                    return (int(eligible[idx[i]]), int(eligible[pos[i]]))
+    return None
+
+
+def repair_exact(w, target, starting_mask, rounds, seed, quiet=True):
+    """
+    Heuristic multi-start exact closure: balance with integer prefix sums,
+    then search all single flips and two-index signed combinations.
+    Returns the best independently verifiable witness; exhaustion is not
+    a proof of infeasibility. Uses no planted subset or answer file.
+    """
+    best = starting_mask.copy()
+    best_r = target-exact_sum(w,best)
+    if best_r == 0 or rounds == 0:
+        return best, 0
+    rng = np.random.default_rng(seed)
+    total = int(w.sum(dtype=np.int64))
+    order = np.argsort(w,kind="stable")
+    for trial in range(1,rounds+1):
+        if trial == 1:
+            mask = best.copy()
+        else:
+            # Independent randomized restart; exact balance below avoids relying on
+            # float rounding of the target ratio for correctness.
+            mask = rng.random(len(w)) < (target/total if total else 0.0)
+        delta = balance_candidate(w,target,mask,rng)
+        if abs(delta) < abs(best_r):
+            best,best_r = mask.copy(),delta
+        # First try the full exact single/signed-pair search.
+        flips = close_one_or_two(w,mask,delta,order)
+        if flips is not None:
+            for i in flips:
+                mask[i] = not mask[i]
+            if exact_sum(w,mask) != target:
+                raise RuntimeError("Exact repair witness failed independent verification.")
+            if not quiet:
+                print(f"  exact repair round {trial}: VERIFIED")
+            return mask,trial
+        # A nearest single flip usually reduces the residual from a wide integer
+        # to a tiny gap, making a second signed-pair search far more likely.
+        eligible = np.flatnonzero(~mask if delta > 0 else mask)
+        if len(eligible):
+            gaps = np.abs(w[eligible]-abs(delta))
+            j = int(eligible[int(np.argmin(gaps))])
+            new_delta = delta + (-1 if delta>0 else 1)*int(w[j])
+            if abs(new_delta) < abs(delta):
+                mask[j] = not mask[j]
+                delta = new_delta
+                if abs(delta)<abs(best_r):
+                    best,best_r=mask.copy(),delta
+                flips=close_one_or_two(w,mask,delta,order)
+                if flips is not None:
+                    for i in flips:
+                        mask[i] = not mask[i]
+                    if exact_sum(w,mask) != target:
+                        raise RuntimeError("Exact repair witness failed independent verification.")
+                    if not quiet:
+                        print(f"  exact repair round {trial}: VERIFIED")
+                    return mask,trial
+        if not quiet:
+            print(f"  exact repair round {trial}/{rounds}: best residual {abs(best_r):,}")
+    if target-exact_sum(w,best)!=best_r:
+        raise RuntimeError("Exact repair residual consistency check failed.")
+    return best,rounds
 
 
 def run(w, target, args):
@@ -354,13 +479,25 @@ def run(w, target, args):
     r = exact_sum(w, mask)-target
     history = [(0, abs(r))]
     proposals = 0
+    repair_trials = 0
     proof = False
     if r and args.mode != "exact":
         if not args.quiet:
             print(f"Initial {step} residual: {r:,}; starting simulated optical search.")
+        # Once the approximate optical noise floor is reached, hand off to
+        # the exact digital repair instead of wasting optical proposals.
+        stop_at = (int(3*optics.expected_noise_sd())
+                   if args.mode == "auto" and args.repair_rounds else 0)
         mask, history, proposals = optical_search(
-            w,target,mask,optics,args.iterations,args.batch,args.seed+300,args.quiet)
+            w,target,mask,optics,args.iterations,args.batch,args.seed+300,args.quiet,stop_at)
         step = "simulated optical-ranked search + digital verification"
+    if exact_sum(w,mask) != target and args.mode != "optical" and args.repair_rounds:
+        old_gap = abs(exact_sum(w,mask)-target)
+        repaired, repair_trials = repair_exact(w,target,mask,args.repair_rounds,args.seed+400,args.quiet)
+        new_gap=abs(exact_sum(w,repaired)-target)
+        if new_gap < old_gap:
+            mask, step = repaired,"exact integer repair (single flips and signed pairs)"
+            history.append((history[-1][0]+1,new_gap))
     if exact_sum(w,mask) != target and args.mode == "auto":
         baseline = greedy(w, target, values, counts)
         baseline_r = exact_sum(w, baseline)-target
@@ -393,7 +530,7 @@ def run(w, target, args):
               "simulated_optical_residual_sd":float(np.std(measured_samples)),
               "predicted_single_readout_sd":optics.expected_noise_sd(),
               "tile_size":args.tile_size,"tiles":len(optics.starts),
-              "optical_proposals_simulated":proposals,
+              "optical_proposals_simulated":proposals, "exact_repair_rounds_used":repair_trials,
               "elapsed_seconds":time.perf_counter()-start,
               "optical_hardware_connected":False}
     return result, mask, history, optics
@@ -478,7 +615,23 @@ def self_test(args):
     vals, counts = groups(w)
     witness, note = grouped_bitset(w,11,vals,counts,10000)
     assert witness is not None and exact_sum(w,witness) == 11
-    print("PASS: two vortex states, 100 exact DP/brute-force comparisons, "
+    # Exact signed-pair check (including duplicate values) against exhaustive
+    # one/two flips on small random instances.
+    for _ in range(200):
+        n = int(rng.integers(1,20))
+        w = rng.integers(0,30,n,dtype=np.int64)
+        m = rng.random(n) < .5
+        d = int(rng.integers(-60,61))
+        from itertools import combinations
+        signed = np.where(m,-w,w)
+        possible = d == 0 or any(int(x.sum()) == d for k in (1,2)
+                        for ids in combinations(range(n),k) for x in [signed[list(ids)]])
+        flips = close_one_or_two(w,m,d,np.argsort(w,kind="stable"))
+        assert (flips is not None) == possible,(w,m,d,flips)
+        if flips is not None:
+            assert len(set(flips))==len(flips)
+            assert sum(int(signed[i]) for i in flips)==d
+    print("PASS: 200 signed-pair search comparisons; two vortex states, 100 exact DP/brute-force comparisons, "
           "multi-tile four-phase recovery, and greedy-trap witness.")
 
 
@@ -490,11 +643,12 @@ def main():
     p.add_argument("--input",type=Path,help="headerless CSV/TXT, JSON integer list, or 1D integer NPY")
     p.add_argument("--seed",type=int,default=42)
     p.add_argument("--mode",choices=("auto","optical","exact"),default="auto",
-                   help="auto: simulated optical search, greedy/DP fallback; optical: random start, no fallback; exact: greedy/DP")
+                   help="auto: simulated optical search, exact integer repair, greedy/DP fallback; optical: random start, no fallback; exact: greedy/repair/DP")
     p.add_argument("--tile-size",type=int,default=4096,help="simulated decisions per optical tile")
     p.add_argument("--noise",type=float,default=1e-6,help="simulated intensity noise SD")
     p.add_argument("--iterations",type=int,default=1500)
     p.add_argument("--batch",type=int,default=128)
+    p.add_argument("--repair-rounds",type=int,default=8,help="exact signed-pair repair restarts (auto/exact modes)")
     p.add_argument("--dp-target-limit",type=int,default=2_000_000)
     p.add_argument("--dp-memory-mib",type=int,default=128)
     p.add_argument("--readout-repeats",type=int,default=20)
@@ -508,7 +662,7 @@ def main():
         self_test(a)
         return
     if (a.n < 1 or a.max_weight < 1 or a.tile_size < 1 or a.iterations < 0 or
-        a.batch < 1 or a.dp_target_limit < 0 or a.dp_memory_mib < 1 or
+        a.batch < 1 or a.repair_rounds < 0 or a.dp_target_limit < 0 or a.dp_memory_mib < 1 or
         a.readout_repeats < 1 or not math.isfinite(a.noise) or a.noise < 0 or a.seed < 0):
         p.error("Invalid size, seed, noise, or budget argument.")
     if not a.input and a.n*a.max_weight > MAX_TOTAL:
@@ -531,19 +685,27 @@ def main():
                          {"type":"generated","seed":a.seed,"n":len(w),
                           "min_weight":1,"max_weight":a.max_weight,
                           "generator":"numpy.random.default_rng"})
-    if mask is not None:
+    if mask is not None and result["verified"]:
         ind = np.flatnonzero(mask)
         # Verify actual unique input indices, not merely a cached residual.
         if len(ind) and (ind[0] < 0 or ind[-1] >= len(w) or np.any(np.diff(ind)<=0)):
             raise RuntimeError("Invalid witness indices.")
-        if int(w[ind].sum(dtype=np.int64)) != result["computed_sum"]:
+        if int(w[ind].sum(dtype=np.int64)) != target or result["computed_sum"] != target:
             raise RuntimeError("Final index verification failed.")
-        # Unverified results are explicitly marked as approximate candidates.
+        # Only independently verified witnesses enter the selected-index file.
         save_selected_indices_json(a.indices,ind,result)
         result["indices_file"] = str(a.indices)
-        result["indices_type"] = "exact witness" if result["verified"] else "unverified candidate"
+        result["indices_type"] = "exact witness"
     else:
-        result["indices_file"] = None
+        # Never leave a stale witness from an earlier run or publish a near miss.
+        empty = {"index_base":0,"verified":False,"status":result["status"],
+                 "dataset":result["dataset"],"n":len(w),"target":target,
+                 "computed_sum":None,"exact_residual":None,
+                 "best_candidate_residual":result.get("exact_residual"),
+                 "selected_count":0,"selected_indices":[]}
+        a.indices.write_text(json.dumps(empty,indent=2,allow_nan=False)+"\n",encoding="utf-8")
+        result["indices_file"] = str(a.indices)
+        result["indices_type"] = "no exact witness; empty index array"
     a.output.write_text(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False),encoding="utf-8")
     if a.plot:
         make_plot(a.plot,fields,history,result)
